@@ -1,0 +1,9 @@
+{
+  "name": "my-custom-stream-engine",
+  "version": "1.0.0",
+  "description": "Private 1080p WEB-DL & Original Arabic Subtitles Engine",
+  "main": "api/index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
