@@ -1,22 +1,22 @@
 const MANIFEST = {
-  id: "org.saad.customstream.v1",
-  version: "1.0.0",
-  name: "My Custom Cinema (1080p + Arabic)",
-  description: "محرك بث شخصي: جودة 1080p WEB-DL أصلية + ترجمة عربية بشرية متزامنة",
+  id: "org.saad.customstream.v2",
+  version: "2.0.0",
+  name: "My Custom Cinema",
+  description: "بث مباشر فوري (1080p / 720p) مع ترجمة عربية أصلية",
   resources: ["stream", "subtitles"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
   catalogs: []
 };
 
-// كلمات تدل على أن الترجمة آلية ويجب استبعادها
+// كلمات تدل على الترجمة الآلية لاستبعادها نهائياً
 const AI_KEYWORDS = [
-  "machine", "google translate", "deepl", "auto-translated",
-  "ai translated", "chatgpt", "ترجمة آلية", "ترجمة جوجل"
+  "machine", "google", "deepl", "auto", "ai ", "chatgpt",
+  "ترجمة آلية", "ترجمة جوجل", "الذكاء الاصطناعي"
 ];
 
-// فرق السحب الرسمية التي تحتوي غالباً على ترجمة عربية مدمجة من Netflix/AppleTV+
-const OFFICIAL_GROUPS = ["flux", "ntb", "cmrg", "tepes", "mzabi", "nf", "amzn", "atvp", "dsnp"];
+// فرق السحب الرسمية لضمان تطابق التوقيت بالملي مع نسخ البث المباشر
+const WEB_SOURCES = ["web-dl", "webrip", "netflix", "nf", "amzn", "atvp", "dsnp", "flux", "ntb", "cmrg"];
 
 function sendJson(res, data) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -25,7 +25,7 @@ function sendJson(res, data) {
   res.status(200).json(data);
 }
 
-async function safeFetch(url, timeoutMs = 4500) {
+async function safeFetch(url, timeoutMs = 5000) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) return null;
@@ -35,83 +35,100 @@ async function safeFetch(url, timeoutMs = 4500) {
   }
 }
 
-// 1. محرك جلب وفلترة البث (بث مباشر فوري + 1080p WEB-DL فقط)
-async function getFilteredStreams(type, id) {
-  const [directData, torrentData] = await Promise.all([
+// تقييم وفرز روابط البث المباشر لاختيار الأسرع والأعلى جودة
+function scoreDirectStream(stream) {
+  const rawText = `${stream.name || ""} ${stream.title || ""} ${stream.description || ""}`.toLowerCase();
+
+  // استبعاد النسخ المصورة أو التالفة
+  if (/(cam|hdcam|ts|telesync|scr|screener|480p|360p)/i.test(rawText)) return -100;
+
+  let score = 0;
+  if (WEB_SOURCES.some((w) => rawText.includes(w))) score += 30;
+  if (rawText.includes("mp4") || rawText.includes("hls") || rawText.includes("direct")) score += 20;
+  if (rawText.includes("fast") || rawText.includes("vip") || rawText.includes("cdn")) score += 15;
+  if (rawText.includes("hevc") || rawText.includes("x265")) score += 5; // حجم أخف وسرعة تحميل أعلى
+
+  return score;
+}
+
+// 1. محرك البث المباشر الحصري (بدون تورنت + خيار واحد 1080p وخيار واحد 720p)
+async function getCleanDirectStreams(type, id) {
+  // الجلب بالتوازي من أسرع خوادم البث المباشر (HTTPS فقط)
+  const [source1, source2] = await Promise.all([
     safeFetch(`https://webstreamr.hayd.uk/stream/${type}/${id}.json`),
-    safeFetch(`https://torrentio.strem.fun/sort=seeders|qualityfilter=4k,720p,480p,scr,cam/stream/${type}/${id}.json`)
+    safeFetch(`https://nuviostreams.hayd.uk/stream/${type}/${id}.json`)
   ]);
 
-  const finalStreams = [];
+  const allRawStreams = [
+    ...(source1?.streams || []),
+    ...(source2?.streams || [])
+  ];
 
-  // أولاً: إضافة روابط البث المباشر الفورية (HTTPS - تعمل في ثانيتين بدون تورنت)
-  if (directData && Array.isArray(directData.streams)) {
-    for (const s of directData.streams) {
-      const fullText = `${s.name || ""} ${s.title || ""}`.toLowerCase();
-      if (fullText.includes("1080") || !fullText.includes("720")) {
-        finalStreams.push({
-          ...s,
-          name: `⚡ بث مباشر فوري\n1080p HTTP`,
-          title: `${s.title || "Direct Stream"}\n✅ تشغيل فوري بدون انتظار`
-        });
+  // التأكد 100% أن الرابط بث مباشر (http) وليس تورنت (infoHash)
+  const directOnly = allRawStreams.filter((s) => s.url && s.url.startsWith("http") && !s.infoHash);
+
+  let best1080 = null;
+  let best1080Score = -999;
+
+  let best720 = null;
+  let best720Score = -999;
+
+  for (const s of directOnly) {
+    const rawText = `${s.name || ""} ${s.title || ""} ${s.description || ""}`.toLowerCase();
+    const score = scoreDirectStream(s);
+    if (score < 0) continue;
+
+    if (rawText.includes("1080")) {
+      if (score > best1080Score) {
+        best1080Score = score;
+        best1080 = s;
+      }
+    } else if (rawText.includes("720")) {
+      if (score > best720Score) {
+        best720Score = score;
+        best720 = s;
+      }
+    } else if (!best1080) {
+      // في حال لم يذكر المصدر الدقة صراحة وكان عالي الجودة
+      if (score > best1080Score) {
+        best1080Score = score;
+        best1080 = s;
       }
     }
   }
 
-  // ثانياً: فلترة روابط 1080p WEB-DL الأصلية
-  if (torrentData && Array.isArray(torrentData.streams)) {
-    const filtered = torrentData.streams
-      .filter((s) => {
-        const text = `${s.name || ""} ${s.title || ""}`.toLowerCase();
-        const is1080 = text.includes("1080p");
-        const isBadQuality = /(cam|hdcam|ts|telesync|scr|screener|remux|2160p|4k)/i.test(text);
-        return is1080 && !isBadQuality;
-      })
-      .map((s) => {
-        const text = `${s.name || ""} ${s.title || ""}`.toLowerCase();
-        const isWebDL = text.includes("web-dl") || text.includes("webrip");
-        const hasOfficialGroup = OFFICIAL_GROUPS.some((g) => text.includes(g));
-        const hasArabicFlag = text.includes("ara") || text.includes("arabic") || text.includes("multi");
+  const cleanStreams = [];
 
-        let score = 0;
-        if (isWebDL) score += 10;
-        if (hasOfficialGroup) score += 15;
-        if (hasArabicFlag) score += 20;
-
-        const badge = (hasOfficialGroup || hasArabicFlag)
-          ? "💎 1080p WEB-DL [ترجمة أصلية مدمجة]"
-          : "🎬 1080p WEB-DL";
-
-        return {
-          ...s,
-          _score: score,
-          name: badge,
-          title: s.title
-        };
-      })
-      .sort((a, b) => b._score - a._score)
-      .slice(0, 5); // الاكتفاء بأفضل 5 روابط فقط لمنع التشتت
-
-    finalStreams.push(...filtered);
+  // بناء بطاقة 1080p أنيقة وخالية من أي كتابات زائدة
+  if (best1080) {
+    cleanStreams.push({
+      url: best1080.url,
+      name: "⚡ 1080p",
+      title: "Full HD",
+      ...(best1080.behaviorHints ? { behaviorHints: best1080.behaviorHints } : {})
+    });
   }
 
-  return finalStreams;
+  // بناء بطاقة 720p أنيقة وخالية من أي كتابات زائدة
+  if (best720) {
+    cleanStreams.push({
+      url: best720.url,
+      name: "⚡ 720p",
+      title: "HD",
+      ...(best720.behaviorHints ? { behaviorHints: best720.behaviorHints } : {})
+    });
+  }
+
+  return cleanStreams;
 }
 
-// 2. محرك جلب ومطابقة الترجمات العربية الأصلية (استبعاد الترجمة الآلية)
-async function getOriginalArabicSubtitles(type, id, extraStr) {
+// 2. محرك الترجمة العربية الأصلية المتزامنة بالملي (مطابقة لنسخ WEB-DL)
+async function getSyncedArabicSubtitles(type, id) {
   const subtitles = [];
   const [imdbId, season, episode] = id.split(":");
   const subdlKey = process.env.SUBDL_API_KEY;
 
-  // استخراج اسم ملف الفيديو المعروض حالياً لمطابقة التوقيت بدقة
-  let videoFilename = "";
-  if (extraStr) {
-    const params = new URLSearchParams(extraStr);
-    videoFilename = (params.get("filename") || "").toLowerCase();
-  }
-
-  // المصدر الأول: SubDL API (أرشيف المترجمين العرب المحترفين)
+  // المصدر الأول: SubDL API (ترجمات بشرية احترافية)
   if (subdlKey) {
     let subdlUrl = `https://api.subdl.com/api/v1/subtitles?api_key=${subdlKey}&imdb_id=${imdbId}&languages=AR`;
     if (type === "series" && season && episode) {
@@ -124,40 +141,35 @@ async function getOriginalArabicSubtitles(type, id, extraStr) {
         const release = (sub.release_name || sub.name || "").toLowerCase();
         const comment = (sub.comment || "").toLowerCase();
 
-        // استبعاد أي ترجمة آلية
+        // رفض أي ترجمة آلية
         if (AI_KEYWORDS.some((kw) => release.includes(kw) || comment.includes(kw))) continue;
 
-        let matchScore = 0;
-        if (release.includes("web-dl") || release.includes("netflix") || release.includes("apple")) matchScore += 10;
-        if (videoFilename && OFFICIAL_GROUPS.some((g) => videoFilename.includes(g) && release.includes(g))) {
-          matchScore += 30; // تطابق تام مع فريق سحب الفيديو
-        }
+        let syncScore = 0;
+        // إعطاء الأولوية القصوى لنسخ WEB-DL لأن البث المباشر يُسحب منها دائماً
+        if (WEB_SOURCES.some((w) => release.includes(w))) syncScore += 40;
+        if (release.includes("1080p") || release.includes("720p")) syncScore += 10;
 
         subtitles.push({
           id: `subdl-${sub.url}`,
           url: `https://dl.subdl.com${sub.url}`,
           lang: "ara",
-          _score: matchScore
+          _score: syncScore
         });
       }
     }
   }
 
-  // المصدر الثاني: OpenSubtitles v3 (مفلتر ومرتب حسب تطابق البصمة والنسخة)
-  const osUrl = extraStr
-    ? `https://opensubtitles-v3.strem.io/subtitles/${type}/${id}/${extraStr}.json`
-    : `https://opensubtitles-v3.strem.io/subtitles/${type}/${id}.json`;
-
-  const osData = await safeFetch(osUrl);
+  // المصدر الثاني: OpenSubtitles v3 (نسخ WEB-DL فقط)
+  const osData = await safeFetch(`https://opensubtitles-v3.strem.io/subtitles/${type}/${id}.json`);
   if (osData && Array.isArray(osData.subtitles)) {
     const arSubs = osData.subtitles
       .filter((s) => s.lang === "ara" || s.lang === "ar")
-      .slice(0, 6)
+      .slice(0, 5)
       .map((s, idx) => ({
         id: s.id || `os-ar-${idx}`,
         url: s.url,
         lang: "ara",
-        _score: 5 - idx
+        _score: 15 - idx
       }));
     subtitles.push(...arSubs);
   }
@@ -177,14 +189,14 @@ module.exports = async (req, res) => {
   const streamMatch = urlPath.match(/^\/stream\/(movie|series)\/([^/]+)\.json$/);
   if (streamMatch) {
     const [, type, id] = streamMatch;
-    const streams = await getFilteredStreams(type, id);
+    const streams = await getCleanDirectStreams(type, id);
     return sendJson(res, { streams });
   }
 
   const subMatch = urlPath.match(/^\/subtitles\/(movie|series)\/([^/]+?)(?:\/([^/]+))?\.json$/);
   if (subMatch) {
-    const [, type, id, extraStr] = subMatch;
-    const subtitles = await getOriginalArabicSubtitles(type, id, extraStr);
+    const [, type, id] = subMatch;
+    const subtitles = await getSyncedArabicSubtitles(type, id);
     return sendJson(res, { subtitles });
   }
 
